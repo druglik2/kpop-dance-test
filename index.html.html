@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>K-Pop Dance 2-Split Prototype</title>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/pose/pose.js" crossorigin="anonymous"></script>
+    <style>
+        body {
+            margin: 0; background-color: #0b0b12; color: #fff;
+            font-family: 'Malgun Gothic', sans-serif;
+            display: flex; flex-direction: column; align-items: center; justify-content: center;
+            min-height: 100vh;
+        }
+        h1 { margin: 5px; color: #ff007f; text-shadow: 0 0 10px #ff007f; font-size: 28px; }
+        p { margin-bottom: 15px; color: #aaa; font-size: 14px; }
+        
+        /* 2분할 게임 스크린 배치 */
+        #game-view {
+            display: flex; gap: 10px; background: #161623; padding: 15px;
+            border-radius: 16px; border: 3px solid #ff007f; box-shadow: 0 0 30px rgba(255, 0, 127, 0.3);
+            position: relative;
+        }
+        .screen-box {
+            position: relative; width: 400px; height: 500px;
+            background: #000; border-radius: 10px; overflow: hidden;
+            border: 2px solid #333;
+        }
+        .screen-label {
+            position: absolute; top: 10px; left: 10px; z-index: 10;
+            background: rgba(0,0,0,0.7); padding: 5px 12px; border-radius: 20px;
+            font-size: 12px; font-weight: bold; border: 1px solid #ff007f;
+        }
+        #right-box .screen-label { border-color: #00f0ff; }
+
+        video, canvas { width: 100%; height: 100%; object-fit: cover; }
+        #instructor-video { background: #111; }
+        #user-video { display: none; } /* 원본 영상은 숨기고 캔버스에 반전 출력 */
+
+        /* 스코어 및 판정 UI */
+        #ui-overlay {
+            display: flex; justify-content: space-between; width: 820px; margin-top: 15px;
+            align-items: center;
+        }
+        #score-board { font-size: 24px; font-weight: bold; color: #00f0ff; text-shadow: 0 0 10px rgba(0,240,255,0.5); }
+        #judgment {
+            font-size: 54px; font-weight: 900; letter-spacing: 3px;
+            min-height: 65px; transform: scale(1); transition: transform 0.05s ease-in-out;
+        }
+        .perfect { color: #ffff00; text-shadow: 0 0 25px #ffff00; animation: pulse 0.1s; }
+        .good { color: #00ff00; text-shadow: 0 0 15px #00ff00; }
+        .miss { color: #ff0000; text-shadow: 0 0 15px #ff0000; }
+
+        @keyframes pulse {
+            0% { transform: scale(1.2); } 100% { transform: scale(1); }
+        }
+        #loading {
+            position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            color: #888; font-size: 16px; z-index: 20;
+        }
+    </style>
+</head>
+<body>
+
+    <h1>K-POP DANCE MASTER</h1>
+    <p>댄서의 움직임을 똑같이 따라 해보세요!</p>
+
+    <div id="game-view">
+        <div id="loading">AI 모션트래킹 로딩 중...</div>
+        
+        <div class="screen-box" id="left-box">
+            <div class="screen-label" style="color:#ff007f;">LEFT: CHOREOGRAPHER</div>
+            <canvas id="instructor-canvas" width="400" height="500"></canvas>
+        </div>
+
+        <div class="screen-box" id="right-box">
+            <div class="screen-label" style="color:#00f0ff;">RIGHT: USER CAMERA</div>
+            <video id="user-video"></video>
+            <canvas id="user-canvas" width="400" height="500"></canvas>
+        </div>
+    </div>
+
+    <div id="ui-overlay">
+        <div id="score-board">SCORE: <span id="score-val">0</span></div>
+        <div id="judgment">READY</div>
+    </div>
+
+    <script>
+        const userVideo = document.getElementById('user-video');
+        const userCanvas = document.getElementById('user-canvas');
+        const userCtx = userCanvas.getContext('2d');
+        const instCanvas = document.getElementById('instructor-canvas');
+        const instCtx = instCanvas.getContext('2d');
+        
+        const scoreVal = document.getElementById('score-val');
+        const judgmentDiv = document.getElementById('judgment');
+        const loadingDiv = document.getElementById('loading');
+
+        let score = 0;
+        let animationFrameId;
+
+        // [강사 동작 가상의 타임라인 데이터 데이터 구조 시뮬레이션]
+        // 실제 게임 개발 시에는 안무가의 프레임별 실제 x,y 좌표 배열(JSON)이 들어갑니다.
+        function getInstructorPose(timestamp) {
+            // 시간에 따라 팔이 위아래로 춤추듯 움직이는 가상의 정답 관절 좌표 생성
+            const wave = Math.sin(timestamp / 400); 
+            return {
+                leftHand:  { x: 0.35, y: 0.4 + wave * 0.2 }, // 왼쪽 손목 정답 위치
+                rightHand: { x: 0.65, y: 0.4 - wave * 0.2 }  // 오른쪽 손목 정답 위치
+            };
+        }
+
+        // 왼쪽 강사 스크린 렌더링 루프
+        function drawInstructor(timestamp) {
+            instCtx.clearRect(0, 0, instCanvas.width, instCanvas.height);
+            
+            // 검은 네온 스타일 배경
+            instCtx.fillStyle = '#0f0f1a';
+            instCtx.fillRect(0, 0, instCanvas.width, instCanvas.height);
+
+            const pose = getInstructorPose(timestamp);
+
+            // 가상의 안무가 바디 라인 및 관절 시각화 (핑크색)
+            instCtx.lineWidth = 5;
+            instCtx.strokeStyle = 'rgba(255, 0, 127, 0.4)';
+            instCtx.beginPath();
+            instCtx.moveTo(pose.leftHand.x * instCanvas.width, pose.leftHand.y * instCanvas.height);
+            instCtx.lineTo(pose.rightHand.x * instCanvas.width, pose.rightHand.y * instCanvas.height);
+            instCtx.stroke();
+
+            // 왼손 관절 원
+            instCtx.fillStyle = '#ff007f';
+            instCtx.beginPath();
+            instCtx.arc(pose.leftHand.x * instCanvas.width, pose.leftHand.y * instCanvas.height, 12, 0, 2*Math.PI);
+            instCtx.fill();
+
+            // 오른손 관절 원
+            instCtx.beginPath();
+            instCtx.arc(pose.rightHand.x * instCanvas.width, pose.rightHand.y * instCanvas.height, 12, 0, 2*Math.PI);
+            instCtx.fill();
+
+            animationFrameId = requestAnimationFrame(drawInstructor);
+            return pose;
+        }
+
+        // [핵심 비교 판정 로직] 
+        // 강사의 현재 정답 좌표와 유저의 카메라 감지 좌표 간의 거리 오차(유사도) 계산
+        function compareUserAndInstructor(userLandmarks) {
+            if (!userLandmarks) return;
+
+            const now = performance.now();
+            const instPose = getInstructorPose(now);
+
+            // MediaPipe 유저 손목 좌표 가져오기 (거울모드 변환 전 원래 반전된 좌표 기준 매칭 필요)
+            // 15번: 왼쪽 손목, 16번: 오른쪽 손목
+            const uLeftHand = userLandmarks[15];
+            const uRightHand = userLandmarks[16];
+
+            // 강사와 유저의 양손 Y축 오차 거리 절대값 계산
+            const errorLeft = Math.abs(uLeftHand.y - instPose.leftHand.y);
+            const errorRight = Math.abs(uRightHand.y - instPose.rightHand.y);
+            const totalError = errorLeft + errorRight;
+
+            // 오차 범위 수치 정밀 튜닝 가능
+            if (totalError < 0.18) {
+                updateJudgment('PERFECT', 'perfect', 15);
+            } else if (totalError < 0.35) {
+                updateJudgment('GOOD', 'good', 5);
+            } else {
+                updateJudgment('MISS', 'miss', 0);
+            }
+        }
+
+        function updateJudgment(text, className, points) {
+            judgmentDiv.innerText = text;
+            judgmentDiv.className = className;
+            score += points;
+            scoreVal.innerText = score;
+        }
+
+        // 오른쪽 유저 카메라 감지 및 스케치 처리
+        function onResults(results) {
+            if (loadingDiv) loadingDiv.style.display = 'none';
+
+            userCtx.save();
+            userCtx.clearRect(0, 0, userCanvas.width, userCanvas.height);
+            
+            // 거울 모드 화면 구성 (좌우 반전 처리)
+            userCtx.translate(userCanvas.width, 0);
+            userCtx.scale(-1, 1);
+            userCtx.drawImage(results.image, 0, 0, userCanvas.width, userCanvas.height);
+
+            if (results.poseLandmarks) {
+                // 실시간 비교 엔진 가동
+                compareUserAndInstructor(results.poseLandmarks);
+
+                // 유저 스켈레톤 라인 드로잉 (민트색)
+                userCtx.fillStyle = '#00f0ff';
+                userCtx.strokeStyle = 'rgba(0, 240, 255, 0.6)';
+                userCtx.lineWidth = 3;
+
+                // 양손을 잇는 스켈레톤 선 그리기
+                const lw = results.poseLandmarks[15];
+                const rw = results.poseLandmarks[16];
+                userCtx.beginPath();
+                userCtx.moveTo(lw.x * userCanvas.width, lw.y * userCanvas.height);
+                userCtx.lineTo(rw.x * userCanvas.width, rw.y * userCanvas.height);
+                userCtx.stroke();
+
+                // 주요 랜드마크 점으로 뿌리기
+                [15, 16, 11, 12, 23, 24].forEach(index => { // 손목, 어깨, 골반만 추려 표시
+                    const lm = results.poseLandmarks[index];
+                    userCtx.beginPath();
+                    userCtx.arc(lm.x * userCanvas.width, lm.y * userCanvas.height, 6, 0, 2 * Math.PI);
+                    userCtx.fill();
+                });
+            }
+            userCtx.restore();
+        }
+
+        // MediaPipe Pose 모델 구성
+        const pose = new Pose({
+            locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/pose/${file}`
+        });
+        pose.setOptions({
+            modelComplexity: 1, smoothLandmarks: true,
+            minDetectionConfidence: 0.5, minTrackingConfidence: 0.5
+        });
+        pose.onResults(onResults);
+
+        // 유저 웹캠 스트리밍 기동
+        const camera = new Camera(userVideo, {
+            onFrame: async () => {
+                await pose.send({image: userVideo});
+            },
+            width: 400, height: 500
+        });
+
+        // 프로토타입 앱 스타트
+        camera.start();
+        animationFrameId = requestAnimationFrame(drawInstructor);
+    </script>
+</body>
+</html>
